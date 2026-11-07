@@ -52,6 +52,14 @@ let mainWindow;
 let appTitle = DEFAULT_APP_TITLE;
 let installedFontsPromise;
 
+// Fonts shipped with the app (fonts/: Coiny, Chewy, Gorditas from Google Fonts). Packaged builds read the
+// unpacked copy, so the render worker gets a real file path (package.json asarUnpack).
+function bundledFontDirectory() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'app.asar.unpacked', 'fonts')
+    : path.join(__dirname, 'fonts');
+}
+
 function fontDirectories() {
   if (process.platform === 'win32') {
     return [
@@ -94,6 +102,8 @@ async function listInstalledFonts() {
           } catch {}
         }
       }
+      // Bundled fonts first: when the same font is also installed, the app's tested copy is used.
+      await scan(bundledFontDirectory());
       await Promise.all(fontDirectories().map(scan));
       const unique = new Map();
       for (const font of fonts) {

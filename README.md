@@ -69,6 +69,7 @@ Untuk sekadar mengemas aplikasi tanpa membuat installer, jalankan `npm run packa
 
 ## Catatan fitur
 
+- Font bawaan (folder `fonts/`, dari Google Fonts): **Coiny**, **Chewy**, **Gorditas** (Regular & Bold) — selalu tersedia tanpa dipasang di sistem. Lisensi OFL/Apache 2.0 ada di folder yang sama.
 - Parameter `font_name` menampilkan font TTF/OTF yang terpasang di perangkat beserta pratinjaunya; font terpilih disediakan ke mesin OpenSCAD saat render. Font TrueType tanpa program hinting (yang membuat mesin WASM crash) tidak ditampilkan.
 - Parameter `icon_left_file`/`icon_right_file` menerima SVG/PNG/JPG/WebP; gambar raster dikonversi menjadi siluet SVG.
 - Override resolusi ekspor hanya menimpa assignment tingkat atas. `$fn` yang ditulis langsung di pemanggilan (mis. `cylinder(d = 5, $fn = 6)` untuk segi enam) tetap dipakai apa adanya.

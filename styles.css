@@ -1,3 +1,10 @@
+/* ---------- Bundled fonts (fonts/, also offered to OpenSCAD by main.cjs) ---------- */
+/* Used by the font previews; system-installed fonts preview by name. */
+@font-face { font-family: 'Coiny'; src: url('fonts/Coiny-Regular.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'Chewy'; src: url('fonts/Chewy-Regular.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'Gorditas'; src: url('fonts/Gorditas-Regular.ttf') format('truetype'); font-weight: 400; font-display: swap; }
+@font-face { font-family: 'Gorditas'; src: url('fonts/Gorditas-Bold.ttf') format('truetype'); font-weight: 700; font-display: swap; }
+
 /* ---------- Design tokens ---------- */
 :root {
   color-scheme: light;

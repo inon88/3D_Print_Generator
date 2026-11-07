@@ -97,7 +97,8 @@
       "lithophane.cjs",
       "heightmap.cjs",
       "mesh-transform.cjs",
-      "transform.cjs"
+      "transform.cjs",
+      "fonts/**"
     ],
     "extraResources": [
       {
