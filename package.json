@@ -41,6 +41,7 @@
       "!.claude{,/**/*}",
       "!vendor{,/**/*}",
       "!release{,/**/*}",
+      "!web{,/**/*}",
       "!renderer.js",
       "!rancangan*.md",
       "!README.md",
