@@ -10,6 +10,7 @@ import { NESTED_TREE_ICONS, isFontParameterName } from './parameters.cjs';
 import { rasterToSvg } from './raster-to-svg.cjs';
 import { recolorLayer, mergeLayers, removeLayer } from './svg-layers.cjs';
 import { prepareHeightmap, encodeGrayPng } from './heightmap.cjs';
+import { escapeHtml, cleanErrorMessage, splitErrorMessage, plateCountLabel, plateGridFor } from './ui-utils.cjs';
 
 const $ = selector => document.querySelector(selector);
 const ui = {
@@ -19,8 +20,12 @@ const ui = {
   toolCount: $('#toolCount'),
   toolMeta: $('#toolMeta'),
   deleteToolButton: $('#deleteToolButton'),
+  updateToolButton: $('#updateToolButton'),
+  exportPresetsButton: $('#exportPresetsButton'),
+  importPresetsButton: $('#importPresetsButton'),
   librarySection: $('.library-section'),
   modeLithophane: $('#modeLithophane'),
+  modeGear: $('#modeGear'),
   modeTools: $('#modeTools'),
   parameterList: $('#parameterList'),
   parameterCount: $('#parameterCount'),
@@ -162,21 +167,13 @@ function autoPlateLayout() {
   if (!state.mesh) return '1x1';
   const bounds = new THREE.Box3().setFromObject(state.mesh, true);
   if (bounds.isEmpty()) return '1x1';
-  const half = PLATE_SIZE / 2 + 0.5;
-  const count = extent => Math.min(AUTO_PLATES_MAX, Math.max(1, Math.ceil((extent - half) / PLATE_PITCH) + 1));
-  return `${count(bounds.max.x)}x${count(-bounds.min.y)}`;
+  return plateGridFor(bounds.max.x, bounds.min.y, PLATE_SIZE, PLATE_PITCH, AUTO_PLATES_MAX);
 }
 
 // The layout actually drawn ('CxR').
 function plateLayout() {
   const setting = plateSetting();
   return setting === 'auto' ? autoPlateLayout() : setting;
-}
-
-function plateCountLabel(layout) {
-  const [columns, rows] = layout.split('x').map(Number);
-  const count = columns * rows;
-  return count === 1 ? '1 plate' : `${count} plates · ${columns} × ${rows}`;
 }
 
 function createPlates(layout) {
@@ -315,12 +312,6 @@ function resizeViewport() {
 new ResizeObserver(resizeViewport).observe(ui.viewport);
 window.addEventListener('resize', resizeViewport);
 
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, character => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  })[character]);
-}
-
 function activeTool() {
   return state.tools.find(tool => tool.id === state.activeToolId) || null;
 }
@@ -329,21 +320,24 @@ function activeTool() {
 // the dropdown lists only the SCAD tools and is disabled while the generator is active.
 const isGeneratorTool = tool => tool?.kind === 'generator';
 const scadTools = () => state.tools.filter(tool => !isGeneratorTool(tool));
-const generatorTool = () => state.tools.find(isGeneratorTool) || null;
+const generatorTool = id => state.tools.find(tool => isGeneratorTool(tool) && (!id || tool.generator === id)) || null;
 
 function updateModeSwitch() {
-  const generatorActive = isGeneratorTool(activeTool());
-  ui.modeLithophane.setAttribute('aria-checked', String(generatorActive));
+  const active = activeTool();
+  const generatorActive = isGeneratorTool(active);
+  ui.modeLithophane.setAttribute('aria-checked', String(generatorActive && active.generator === 'lithophane'));
+  ui.modeGear.setAttribute('aria-checked', String(generatorActive && active.generator === 'gear'));
   ui.modeTools.setAttribute('aria-checked', String(!generatorActive));
-  ui.modeLithophane.disabled = !generatorTool();
+  ui.modeLithophane.disabled = !generatorTool('lithophane');
+  ui.modeGear.disabled = !generatorTool('gear');
   ui.librarySection.classList.toggle('is-generator', generatorActive);
   ui.toolSelect.disabled = generatorActive || !scadTools().length;
 }
 
 function chooseMode(mode) {
-  if (mode === 'lithophane') {
-    const generator = generatorTool();
-    if (generator && !isGeneratorTool(activeTool())) switchTool(generator.id);
+  if (mode === 'lithophane' || mode === 'gear') {
+    const generator = generatorTool(mode);
+    if (generator && activeTool()?.id !== generator.id) switchTool(generator.id);
   } else if (isGeneratorTool(activeTool())) {
     const tools = scadTools();
     const next = tools.find(tool => tool.id === state.lastScadToolId) || tools[0];
@@ -450,20 +444,95 @@ function presetStorageKey(tool) {
   return `${PRESET_STORAGE_PREFIX}${tool.id}`;
 }
 
+// Presets live in library/presets/<tool>.json (main process). They are kept in memory per tool and
+// written back on every change; presets from the old browser storage are moved over the first time.
+const presetCache = new Map();
+
 function getPresetList() {
   const tool = activeTool();
-  if (!tool) return [];
-  try {
-    const value = localStorage.getItem(presetStorageKey(tool));
-    return value ? JSON.parse(value) : [];
-  } catch (error) {
-    console.error('Could not read presets:', error);
-    return [];
-  }
+  return tool ? presetCache.get(tool.id) || [] : [];
 }
 
 function writePresetList(presets) {
-  localStorage.setItem(presetStorageKey(activeTool()), JSON.stringify(presets));
+  const tool = activeTool();
+  if (!tool) return;
+  presetCache.set(tool.id, presets);
+  window.formforge.writePresets(tool.id, presets).catch(error => toast(`Presets could not be saved: ${cleanErrorMessage(error.message)}`, true));
+}
+
+async function loadPresets(tool) {
+  if (!tool) return;
+  let list = null;
+  try { list = await window.formforge.readPresets(tool.id); } catch (error) { console.error('Could not read presets:', error); }
+  if (list === null) {
+    // First run with file storage: take over what the browser storage held.
+    try {
+      const stored = JSON.parse(localStorage.getItem(presetStorageKey(tool)) || '[]');
+      list = Array.isArray(stored) ? stored.filter(preset => preset && typeof preset.name === 'string' && preset.values && typeof preset.values === 'object') : [];
+    } catch { list = []; }
+    if (list.length) {
+      try { list = await window.formforge.writePresets(tool.id, list); } catch (error) { console.error('Could not move presets:', error); }
+    }
+  }
+  presetCache.set(tool.id, list);
+  if (tool.id === state.activeToolId) {
+    renderPresetSelect(ui.presetSelect.value);
+    updateParameterHint();
+  }
+}
+
+async function exportPresets() {
+  const tool = activeTool();
+  if (!tool) return;
+  try {
+    const result = await window.formforge.exportPresets(tool.id, getPresetList());
+    if (!result.canceled) toast(`Exported ${result.count} preset${result.count === 1 ? '' : 's'}.
+${result.filePath}`);
+  } catch (error) {
+    toast(cleanErrorMessage(error.message), true);
+  }
+}
+
+async function importPresets() {
+  const tool = activeTool();
+  if (!tool) return;
+  try {
+    const result = await window.formforge.importPresets();
+    if (result.canceled) return;
+    const list = [...getPresetList()];
+    for (const preset of result.presets) {
+      const existing = list.findIndex(item => item.name.toLocaleLowerCase() === preset.name.toLocaleLowerCase());
+      if (existing >= 0) list[existing] = { ...preset, id: list[existing].id };
+      else list.push(preset);
+    }
+    writePresetList(list);
+    renderPresetSelect(ui.presetSelect.value);
+    toast(`Imported ${result.presets.length} preset${result.presets.length === 1 ? '' : 's'}.`);
+  } catch (error) {
+    toast(cleanErrorMessage(error.message), true);
+  }
+}
+
+async function updateActiveToolFromUrl() {
+  const tool = activeTool();
+  if (!tool?.sourceUrl) return;
+  if (state.dirty && !confirm('You have unsaved parameter changes. Update the tool and discard them?')) return;
+  ui.updateToolButton.disabled = true;
+  try {
+    const result = await window.formforge.updateToolFromUrl(tool.id);
+    state.tools = result.tools;
+    if (!result.updated) {
+      toast('This tool is already up to date.');
+      return;
+    }
+    refreshToolSelect();
+    switchTool(tool.id, true);
+    toast(`"${tool.name}" updated from its source URL.`);
+  } catch (error) {
+    toast(cleanErrorMessage(error.message), true);
+  } finally {
+    ui.updateToolButton.disabled = false;
+  }
 }
 
 function renderPresetSelect(selectedId = '') {
@@ -516,18 +585,6 @@ function setEmptyState(title, message, actions = [], busy = false) {
   ui.emptyActions.innerHTML = actions.map(action =>
     `<button class="button ${action.primary ? 'button-primary' : 'button-secondary'} button-compact" type="button" data-empty-action="${escapeHtml(action.id)}">${escapeHtml(action.label)}</button>`
   ).join('');
-}
-
-// ipcRenderer.invoke prefixes main-process errors with "Error invoking remote method '…': Error: ".
-function cleanErrorMessage(message) {
-  return String(message || 'Something went wrong.').replace(/^Error invoking remote method '[^']+':\s*(?:\w*Error:\s*)?/, '');
-}
-
-function splitErrorMessage(message) {
-  const text = cleanErrorMessage(message);
-  const marker = text.search(/\n\s*\n?OpenSCAD output:\n/);
-  if (marker < 0) return { summary: text, details: '' };
-  return { summary: text.slice(0, marker).trim(), details: text.slice(marker).replace(/^\s*OpenSCAD output:\n/, '').trim() };
 }
 
 function showNotice(title, message) {
@@ -1162,7 +1219,7 @@ function renderParameters() {
   ui.breadcrumbCategory.hidden = !tool;
   ui.breadcrumbCategory.textContent = tool ? toolSourceLabel(tool) : '';
   ui.toolMeta.textContent = tool ? [toolSourceLabel(tool), formatDate(tool.createdAt) && `added ${formatDate(tool.createdAt)}`].filter(Boolean).join(' · ') : '';
-  for (const control of [ui.addParameterButton, ui.resetParamsButton, ui.savePresetButton, ui.presetSelect, ui.deleteToolButton, ui.exportButton, ui.renderButton]) {
+  for (const control of [ui.addParameterButton, ui.resetParamsButton, ui.savePresetButton, ui.exportPresetsButton, ui.importPresetsButton, ui.presetSelect, ui.deleteToolButton, ui.exportButton, ui.renderButton]) {
     control.disabled = !tool;
   }
   // The built-in generator cannot be deleted and has a fixed set of parameters.
@@ -1170,7 +1227,8 @@ function renderParameters() {
     ui.deleteToolButton.disabled = true;
     ui.addParameterButton.disabled = true;
   }
-  ui.deleteToolButton.title = isGeneratorTool(tool) ? 'The built-in Lithophane generator cannot be deleted' : 'Delete tool';
+  ui.updateToolButton.hidden = !tool?.sourceUrl;
+  ui.deleteToolButton.title = isGeneratorTool(tool) ? 'Built-in generators cannot be deleted' : 'Delete tool';
   if (!tool) {
     ui.parameterCount.textContent = '0';
     ui.parameterList.innerHTML = '<div class="empty-parameters">Add a tool to start adjusting parameters. A tool is one OpenSCAD model — a single <b>.scad</b> file, a project folder, or a link.</div>';
@@ -2098,6 +2156,7 @@ function switchTool(toolId, force = false) {
   ui.parameterList.replaceChildren();
   applyValues(tool, defaultValues(tool));
   renderPresetSelect();
+  loadPresets(tool);
   updateParameterHint();
   resetPreview(tool);
   queuePreview();
@@ -2181,6 +2240,10 @@ const ADD_TOOL_SOURCES = [
     icon: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/>'
   },
   {
+    id: 'zip', title: 'ZIP archive', description: 'A zipped project, such as a GitHub "Download ZIP".',
+    icon: '<path d="M12 3v3m0 3v3m0 3v3M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/>'
+  },
+  {
     id: 'project', title: 'Project folder', description: 'Models that use include/use, images, SVG, or mesh files.',
     icon: '<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H10l2 2h7.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5v-10Z"/>'
   },
@@ -2226,8 +2289,11 @@ function openAddToolModal() {
     $('#urlImportForm').hidden = true;
     button.disabled = true;
     try {
-      const result = source === 'project' ? await window.formforge.importProject() : await window.formforge.importFile();
-      if (onToolAdded(result, `"${result?.tool.name}" added to the library.`)) closeModal();
+      const result = source === 'project' ? await window.formforge.importProject()
+        : source === 'zip' ? await window.formforge.importZip()
+          : await window.formforge.importFile();
+      const extra = source === 'zip' && result?.scadCount > 1 ? ` Main file: ${result.mainFile} (${result.scadCount} .scad files found).` : '';
+      if (onToolAdded(result, `"${result?.tool.name}" added to the library.${extra}`)) closeModal();
     } catch (error) {
       showModalError('addToolFileError', error.message || 'Could not import the tool.');
     } finally {
@@ -2269,6 +2335,11 @@ function openSettings() {
       <label class="modal-field"><span>Default export format</span>
         <select id="exportFormat" class="modal-select"><option value="stl">STL · geometry only</option><option value="3mf">3MF · geometry with colors</option></select>
       </label>
+      <div class="modal-section"><h3>Slicer</h3><p>Optional. Exports can open directly in your slicer program.</p></div>
+      <label class="modal-field"><span>Slicer program</span>
+        <div class="input-with-button"><input id="slicerPath" class="modal-input" value="${escapeHtml(settings.slicerPath || '')}" placeholder="Not set"><button id="browseSlicer" class="button button-secondary" type="button">Browse…</button><button id="detectSlicer" class="button button-secondary" type="button">Detect</button></div>
+      </label>
+      <div class="setting-row"><div class="setting-copy"><strong>Open in slicer after export</strong><small>The export dialog can still turn this off for a single export</small></div><input id="openInSlicer" class="toggle" type="checkbox" ${settings.openInSlicer ? 'checked' : ''}></div>
       <div class="modal-section"><h3>Preview</h3></div>
       <div class="setting-row"><div class="setting-copy"><strong>Automatic preview</strong><small>Render again shortly after a parameter changes</small></div><input id="autoPreview" class="toggle" type="checkbox" ${settings.autoPreview ? 'checked' : ''}></div>
       <label class="modal-field"><span>Automatic preview delay · <b id="delayDisplay">${settings.previewDelay || 700} ms</b></span><input id="previewDelay" type="range" min="150" max="3000" step="50" value="${settings.previewDelay || 700}"></label>
@@ -2320,6 +2391,15 @@ function openSettings() {
     const result = await window.formforge.chooseExportDirectory($('#exportDirectory').value);
     if (result) $('#exportDirectory').value = result;
   });
+  $('#browseSlicer').addEventListener('click', async () => {
+    const result = await window.formforge.chooseSlicer();
+    if (result) $('#slicerPath').value = result;
+  });
+  $('#detectSlicer').addEventListener('click', async () => {
+    const found = await window.formforge.detectSlicers();
+    if (found.length) $('#slicerPath').value = found[0];
+    toast(found.length ? `Found ${found.length} slicer${found.length === 1 ? '' : 's'}; using the first. Use Browse to pick another.` : 'No known slicer was found. Use Browse to choose it.', !found.length);
+  });
   $('#settingsForm').addEventListener('submit', async event => {
     event.preventDefault();
     const saveButton = $('#saveSettings');
@@ -2330,6 +2410,8 @@ function openSettings() {
         appTitle: $('#appTitle').value,
         exportDirectory: $('#exportDirectory').value,
         exportFormat: $('#exportFormat').value,
+        slicerPath: $('#slicerPath').value.trim(),
+        openInSlicer: $('#openInSlicer').checked,
         autoPreview: $('#autoPreview').checked,
         previewDelay: Number($('#previewDelay').value),
         theme: $('#theme').value,
@@ -2385,6 +2467,7 @@ function openExportModal() {
     ${plateChoice}
     <div class="modal-note">Exported at maximum resolution: curves stay within about 0.015 mm of the true shape, finer than a 3D printer can reproduce. This replaces the model's own <code>$fn</code>/<code>$fa</code>/<code>$fs</code> preview settings, so export can take longer than the preview. Set printer, material, and print settings in your slicer.</div>
     ${exportTransformPayload(tool) ? '<div class="modal-note">The viewport transform from the Transform group is applied to the exported mesh, centered on the plate origin.</div>' : ''}
+    ${state.settings?.slicerPath ? `<div class="setting-row"><div class="setting-copy"><strong>Open in slicer after export</strong><small>${escapeHtml(state.settings.slicerPath.split(/[\\/]/).pop())}</small></div><input id="exportOpenInSlicer" class="toggle" type="checkbox" ${state.settings.openInSlicer ? 'checked' : ''}></div>` : ''}
     <div id="exportError"></div>
     <div class="modal-actions"><button class="button button-secondary" type="button" data-close>Cancel</button><button id="confirmExport" class="button button-primary" type="button" autofocus>${confirmLabel}</button></div>`, 'modal-wide');
   let format = initial;
@@ -2405,6 +2488,7 @@ function openExportModal() {
     // The save dialog opens first; the elapsed counter then reflects the render itself.
     const startedAt = performance.now();
     let progress = null;
+    let stopButton = null;
     const stopProgress = window.formforge.onExportProgress(next => { progress = next; });
     const ticker = setInterval(() => {
       const seconds = Math.round((performance.now() - startedAt) / 1000);
@@ -2412,25 +2496,39 @@ function openExportModal() {
         const plate = progress ? `plate ${progress.plate}${progress.count ? ` of ${progress.count}` : ''} · ` : '';
         button.textContent = `Rendering ${plate}maximum quality… ${seconds} s`;
         closeButtons.forEach(element => { element.disabled = true; });
+        // A running export can be stopped; the other buttons stay locked until it ends.
+        if (!stopButton) {
+          stopButton = document.createElement('button');
+          stopButton.type = 'button';
+          stopButton.className = 'button button-secondary';
+          stopButton.textContent = 'Stop export';
+          stopButton.addEventListener('click', () => { stopButton.disabled = true; window.formforge.cancelExport(); });
+          button.before(stopButton);
+        }
       }
     }, 500);
     setStatus(`Exporting ${tool.name} as ${format.toUpperCase()}${perPlate ? ', one file per plate' : ''}…`);
     try {
       const result = await window.formforge.export(tool.id, { ...state.values }, format, exportTransformPayload(tool), { perPlate });
       if (result.canceled) {
-        setStatus('Export canceled');
+        setStatus(result.stopped ? 'Export stopped' : 'Export canceled');
+        if (result.stopped) toast('Export stopped.');
         button.disabled = false;
         button.textContent = confirmLabel;
         return;
       }
       state.settings.exportDirectory = result.filePath.replace(/[\\/][^\\/]+$/, '');
       updateAppStatus();
+      const openInSlicer = $('#exportOpenInSlicer')?.checked === true;
       closeModal();
       const size = result.bytes >= 1024 * 1024 ? `${(result.bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(result.bytes / 1024))} KB`;
       const where = result.files?.length > 1
         ? `${result.files.length} files · ${result.files.map(file => file.filePath.split(/[\\/]/).pop()).join(', ')}`
         : result.filePath;
       setStatus(`Exported ${where} · ${size}`);
+      if (openInSlicer) {
+        try { await window.formforge.openInSlicer(result.files?.length ? result.files.map(file => file.filePath) : [result.filePath]); } catch (error) { toast(cleanErrorMessage(error.message), true); }
+      }
       if (result.quality === 'maximum') toast(`Exported at maximum quality · ${size}\n${where}`);
       else toast(`Maximum quality took too long for this model, so it was exported at the model's own resolution · ${size}\n${where}`, true);
     } catch (error) {
@@ -2441,6 +2539,7 @@ function openExportModal() {
     } finally {
       stopProgress();
       clearInterval(ticker);
+      stopButton?.remove();
       closeButtons.forEach(element => { element.disabled = false; });
     }
   });
@@ -2784,6 +2883,7 @@ async function deleteActiveTool() {
     const result = await window.formforge.deleteTool(tool.id);
     state.tools = result.tools;
     if (!result.deleted) return;
+    presetCache.delete(tool.id);
     try { localStorage.removeItem(presetStorageKey(tool)); } catch {}
     refreshToolSelect();
     switchTool(scadTools()[0]?.id || generatorTool()?.id || '', true);
@@ -2816,6 +2916,7 @@ $('#addToolButton').addEventListener('click', openAddToolModal);
 ui.deleteToolButton.addEventListener('click', deleteActiveTool);
 ui.toolSelect.addEventListener('change', () => switchTool(ui.toolSelect.value));
 ui.modeLithophane.addEventListener('click', () => chooseMode('lithophane'));
+ui.modeGear.addEventListener('click', () => chooseMode('gear'));
 ui.modeTools.addEventListener('click', () => chooseMode('tools'));
 ui.renderButton.addEventListener('click', generatePreview);
 ui.resetParamsButton.addEventListener('click', () => {
@@ -2831,6 +2932,9 @@ ui.resetParamsButton.addEventListener('click', () => {
 ui.addParameterButton.addEventListener('click', openAddParameterModal);
 ui.savePresetButton.addEventListener('click', openSavePresetModal);
 ui.deletePresetButton.addEventListener('click', deleteSelectedPreset);
+ui.exportPresetsButton.addEventListener('click', exportPresets);
+ui.importPresetsButton.addEventListener('click', importPresets);
+ui.updateToolButton.addEventListener('click', updateActiveToolFromUrl);
 ui.presetSelect.addEventListener('change', () => {
   const tool = activeTool();
   if (!tool) return;

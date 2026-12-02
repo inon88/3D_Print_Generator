@@ -86,9 +86,11 @@ function readZip(buffer) {
     if (buffer.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('The exported 3MF has a damaged ZIP entry.');
     const dataStart = localOffset + 30 + buffer.readUInt16LE(localOffset + 26) + buffer.readUInt16LE(localOffset + 28);
     const compressed = buffer.subarray(dataStart, dataStart + compressedSize);
+    // Entries larger than this are refused before inflating, so a tiny archive cannot expand into memory.
+    if (size > 150 * 1024 * 1024) throw new Error('The ZIP archive contains a file that is too large.');
     let data;
     if (method === 0) data = Buffer.from(compressed);
-    else if (method === 8) data = zlib.inflateRawSync(compressed);
+    else if (method === 8) data = zlib.inflateRawSync(compressed, { maxOutputLength: size + 1 });
     else throw new Error('The exported 3MF uses an unsupported ZIP compression method.');
     if (data.length !== size) throw new Error('The exported 3MF has a damaged ZIP entry.');
     entries.push({ name, data });

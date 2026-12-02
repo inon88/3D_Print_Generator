@@ -69,6 +69,11 @@ Untuk sekadar mengemas aplikasi tanpa membuat installer, jalankan `npm run packa
 
 ## Catatan fitur
 
+- **Tool bawaan** (`examples/library/`): Box with lid, Cable clip, Round spacer, Letter beads. Masing-masing ditambahkan sekali ke pustaka lokal saat aplikasi dijalankan; yang sudah dihapus tidak muncul lagi. **Generator bawaan** tanpa OpenSCAD: Lithophane dan Gear (mode di bagian atas sidebar).
+- **Add tool** juga menerima **ZIP archive** (mis. "Download ZIP" dari GitHub); file `.scad` utama dipilih otomatis. Tool dari URL punya tombol update (⟳).
+- **Preset** disimpan sebagai file JSON di pustaka lokal (dapat diekspor/diimpor dari tombol di samping daftar preset).
+- **Slicer** (Settings): pilih program slicer, lalu ekspor dapat langsung dibuka di sana.
+- Preview yang parameternya tidak berubah dijawab dari cache, dan render lama dibatalkan saat parameter berubah. Ekspor yang lama dapat dihentikan dengan tombol **Stop export**.
 - Font bawaan (folder `fonts/`, dari Google Fonts): **Coiny**, **Chewy**, **Gorditas** (Regular & Bold) — selalu tersedia tanpa dipasang di sistem. Lisensi OFL/Apache 2.0 ada di folder yang sama.
 - Parameter `font_name` menampilkan font TTF/OTF yang terpasang di perangkat beserta pratinjaunya; font terpilih disediakan ke mesin OpenSCAD saat render. Font TrueType tanpa program hinting (yang membuat mesin WASM crash) tidak ditampilkan.
 - Parameter `icon_left_file`/`icon_right_file` menerima SVG/PNG/JPG/WebP; gambar raster dikonversi menjadi siluet SVG.

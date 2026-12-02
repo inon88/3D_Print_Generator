@@ -4,6 +4,7 @@ const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 const { randomUUID } = require('node:crypto');
 const net = require('node:net');
+const { spawn } = require('node:child_process');
 const dns = require('node:dns/promises');
 const { PARAMETER_PARSER_VERSION, NESTED_TREE_ICONS, parseParameters, isFontParameterName } = require('./parameters.cjs');
 const { exportsSeparateObjects, findMissingReferencedAssets } = require('./scad-assets.cjs');
@@ -13,7 +14,16 @@ const { indexIconPacks, readIcon } = require('./icon-library.cjs');
 const { validateHeightmapPng, LITHOPHANE_LIMITS } = require('./heightmap.cjs');
 const { LITHOPHANE_GENERATOR_VERSION, LITHOPHANE_IMAGE_PARAMETER, LITHOPHANE_TOOL, lithophaneManifest } = require('./lithophane.cjs');
 const { normalizeTransformPayload, parseItemEchoes, parsePlateCount, MAX_EXPORT_PLATES } = require('./transform.cjs');
-const { applyMeshTransform, groupObjectsAsParts } = require('./mesh-transform.cjs');
+const { applyMeshTransform, groupObjectsAsParts, readZip } = require('./mesh-transform.cjs');
+const { planZipImport } = require('./zip-import.cjs');
+const { GEAR_GENERATOR_VERSION, GEAR_TOOL, gearManifest } = require('./gear.cjs');
+const { RenderCache } = require('./render-cache.cjs');
+
+// Built-in generator tools (JavaScript meshes, no .scad). Each has its own mode in the sidebar and cannot be deleted.
+const GENERATORS = {
+  lithophane: { tool: LITHOPHANE_TOOL, version: LITHOPHANE_GENERATOR_VERSION, manifest: lithophaneManifest, worker: 'lithophane-worker.cjs' },
+  gear: { tool: GEAR_TOOL, version: GEAR_GENERATOR_VERSION, manifest: gearManifest, worker: 'gear-worker.cjs' }
+};
 
 const DEFAULT_APP_TITLE = 'BonaStudio';
 const MAX_SCAD_BYTES = 10 * 1024 * 1024;
@@ -45,7 +55,10 @@ const DEFAULT_SETTINGS = {
   snapRotate: 15,
   snapScale: 10,
   // Build plates shown in the viewport: 'auto' (enough to cover the model) or columns x rows of 256 mm plates.
-  plateLayout: 'auto'
+  plateLayout: 'auto',
+  // External slicer: path of its program (or .app on macOS); empty = none. Exports can open in it.
+  slicerPath: '',
+  openInSlicer: false
 };
 
 let mainWindow;
@@ -121,7 +134,14 @@ function dataPaths() {
   return { root, tools: path.join(root, 'tools'), settings: path.join(root, 'settings.json'), initialized: path.join(root, '.initialized') };
 }
 
-async function ensureLibrary() {
+// Startup and every IPC call may ask for the library at once; one run at a time keeps seeding from adding tools twice.
+let ensuringLibrary = null;
+function ensureLibrary() {
+  if (!ensuringLibrary) ensuringLibrary = ensureLibraryOnce().finally(() => { ensuringLibrary = null; });
+  return ensuringLibrary;
+}
+
+async function ensureLibraryOnce() {
   const { root, tools, initialized } = dataPaths();
   await fs.mkdir(tools, { recursive: true });
   // Print setup moved to the slicer; drop the configuration file written by earlier versions.
@@ -138,13 +158,43 @@ async function ensureLibrary() {
     }
     await fs.writeFile(initialized, new Date().toISOString(), 'utf8');
   }
+  await seedBundledTools(root);
   await ensureGeneratorTools(tools);
+}
+
+// Ready-made tools from examples/library. Each file is added once (tracked in .seeded.json), so a tool
+// the user deletes does not come back, and tools added in later versions appear on the next start.
+async function seedBundledTools(root) {
+  const directory = path.join(__dirname, 'examples', 'library');
+  const recordPath = path.join(root, '.seeded.json');
+  let seeded = [];
+  try { seeded = JSON.parse(await fs.readFile(recordPath, 'utf8')); } catch {}
+  let files;
+  try { files = (await fs.readdir(directory)).filter(file => file.endsWith('.scad')).sort(); } catch { return; }
+  let changed = false;
+  for (const file of files) {
+    if (seeded.includes(file)) continue;
+    try {
+      const name = path.basename(file, '.scad').replace(/-/g, ' ').replace(/^./, character => character.toUpperCase());
+      await saveTool(await fs.readFile(path.join(directory, file), 'utf8'), name, 'Built-in');
+      seeded.push(file);
+      changed = true;
+    } catch (error) {
+      console.error('Could not add the built-in tool ' + file + ':', error);
+    }
+  }
+  if (changed) await fs.writeFile(recordPath, JSON.stringify(seeded), 'utf8');
 }
 
 // Built-in generator tools (no .scad; the mesh is built in JavaScript). They have their own
 // mode in the sidebar and cannot be deleted, so a missing one is created again.
 async function ensureGeneratorTools(tools) {
-  const directory = path.join(tools, LITHOPHANE_TOOL.id);
+  for (const generator of Object.values(GENERATORS)) await ensureGeneratorTool(tools, generator);
+}
+
+async function ensureGeneratorTool(tools, generator) {
+  const { tool, manifest: buildManifest } = generator;
+  const directory = path.join(tools, tool.id);
   try {
     await fs.access(path.join(directory, 'manifest.json'));
     return;
@@ -153,10 +203,10 @@ async function ensureGeneratorTools(tools) {
   }
   try {
     await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(path.join(directory, LITHOPHANE_TOOL.entry), JSON.stringify({ generator: LITHOPHANE_TOOL.generator }), 'utf8');
-    await fs.writeFile(path.join(directory, 'manifest.json'), JSON.stringify(lithophaneManifest(), null, 2), 'utf8');
+    await fs.writeFile(path.join(directory, tool.entry), JSON.stringify({ generator: tool.generator }), 'utf8');
+    await fs.writeFile(path.join(directory, 'manifest.json'), JSON.stringify(buildManifest(), null, 2), 'utf8');
   } catch (error) {
-    console.error('Could not create the lithophane generator:', error);
+    console.error('Could not create the ' + tool.name + ' generator:', error);
   }
 }
 
@@ -199,10 +249,11 @@ async function readManifest(toolId) {
   const sourcePath = path.resolve(path.dirname(manifestPath), manifest.entry);
   if (!sourcePath.startsWith(`${path.dirname(manifestPath)}${path.sep}`)) throw new Error('Invalid tool path.');
   if (isGenerator(manifest)) {
-    if (manifest.generator !== LITHOPHANE_TOOL.generator) throw new Error('Unknown generator tool.');
-    // Parameters come from lithophane.cjs; refresh them when the generator changes.
-    if (manifest.generatorVersion !== LITHOPHANE_GENERATOR_VERSION) {
-      const fresh = lithophaneManifest(manifest.createdAt);
+    const generator = GENERATORS[manifest.generator];
+    if (!generator || generator.tool.id !== manifest.id) throw new Error('Unknown generator tool.');
+    // Parameters come from the generator's module; refresh them when the generator changes.
+    if (manifest.generatorVersion !== generator.version) {
+      const fresh = generator.manifest(manifest.createdAt);
       Object.assign(manifest, { parameters: fresh.parameters, generatorVersion: fresh.generatorVersion });
       await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     }
@@ -263,6 +314,32 @@ async function isExistingDirectory(target) {
   }
 }
 
+// Slicer programs are launched later, so only an existing file (or a macOS .app folder) is accepted.
+async function isExistingFile(target) {
+  if (typeof target !== 'string' || !target || !path.isAbsolute(target)) return false;
+  try {
+    const stat = await fs.stat(target);
+    return stat.isFile() || (process.platform === 'darwin' && stat.isDirectory() && target.endsWith('.app'));
+  } catch {
+    return false;
+  }
+}
+
+function slicerCandidates() {
+  if (process.platform === 'win32') {
+    const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs')].filter(Boolean);
+    const relative = [
+      ['Bambu Studio', 'bambu-studio.exe'], ['OrcaSlicer', 'orca-slicer.exe'],
+      ['Prusa3D', 'PrusaSlicer', 'prusa-slicer.exe'], ['UltiMaker Cura', 'UltiMaker-Cura.exe'], ['Ultimaker Cura', 'Cura.exe']
+    ];
+    return roots.flatMap(root => relative.map(parts => path.join(root, ...parts)));
+  }
+  if (process.platform === 'darwin') {
+    return ['BambuStudio', 'OrcaSlicer', 'PrusaSlicer', 'UltiMaker Cura'].map(name => `/Applications/${name}.app`);
+  }
+  return [];
+}
+
 async function settingsWrite(settings) {
   const current = await settingsRead();
   const requestedAppTitle = settings.appTitle;
@@ -289,6 +366,8 @@ async function settingsWrite(settings) {
     snapMove: clampSetting(settings.snapMove, 0.1, 100, current.snapMove),
     snapRotate: clampSetting(settings.snapRotate, 1, 90, current.snapRotate),
     snapScale: clampSetting(settings.snapScale, 1, 100, current.snapScale),
+    slicerPath: settings.slicerPath === undefined ? current.slicerPath : (await isExistingFile(settings.slicerPath) ? settings.slicerPath : ''),
+    openInSlicer: typeof settings.openInSlicer === 'boolean' ? settings.openInSlicer : current.openInSlicer,
     plateLayout: typeof settings.plateLayout === 'string' && /^(auto|[1-4]x[1-4])$/.test(settings.plateLayout) ? settings.plateLayout : current.plateLayout
   };
   await fs.mkdir(path.dirname(dataPaths().settings), { recursive: true });
@@ -319,6 +398,17 @@ async function saveTool(source, name, category, sourceUrl = '') {
 }
 
 class RenderTimeoutError extends Error {}
+class RenderCancelledError extends Error {}
+
+// Finished previews, so unchanged parameters are answered without starting OpenSCAD again.
+const previewCache = new RenderCache();
+// Cancels the preview worker that is still running; a newer request makes its result obsolete.
+let cancelRunningPreview = null;
+function beginPreview() {
+  cancelRunningPreview?.();
+  cancelRunningPreview = null;
+  return cancel => { cancelRunningPreview = cancel; };
+}
 
 // Checks every value against the manifest (type, range, options); defaults fill the gaps.
 function validateParameterValues(manifest, values) {
@@ -401,7 +491,7 @@ async function prepareRenderJob(toolId, values) {
 }
 
 // quality: { fa, fs } overrides top-level resolution with $fn=0; null keeps the model's own settings.
-function runRenderWorker(job, format, quality, timeoutMs) {
+function runRenderWorker(job, format, quality, timeoutMs, onCancel) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(job.workerPath, {
       workerData: {
@@ -427,6 +517,7 @@ function runRenderWorker(job, format, quality, timeoutMs) {
       else resolve({ output: Buffer.from(output.output), items: parseItemEchoes(output.itemEchoes), plates: parsePlateCount(output.itemEchoes) });
     };
     const timer = setTimeout(() => finish(new RenderTimeoutError(`Rendering exceeded the ${Math.round(timeoutMs / 1000)}-second time limit.`)), timeoutMs);
+    onCancel?.(() => finish(new RenderCancelledError('Render canceled.')));
     worker.once('message', result => {
       if (result.error) finish(new Error(result.error));
       else if (!(result.output instanceof ArrayBuffer)) finish(new Error('OpenSCAD WASM returned an invalid mesh.'));
@@ -456,13 +547,14 @@ async function prepareGeneratorJob(manifest, sourcePath, values) {
       throw new Error('The lithophane image could not be found. Choose the image again.');
     }
   }
+  const workerFile = GENERATORS[manifest.generator].worker;
   const workerPath = app.isPackaged
-    ? path.join(process.resourcesPath, 'app.asar.unpacked', 'lithophane-worker.cjs')
-    : path.join(__dirname, 'lithophane-worker.cjs');
+    ? path.join(process.resourcesPath, 'app.asar.unpacked', workerFile)
+    : path.join(__dirname, workerFile);
   return { workerPath, imagePath, params, name: manifest.name };
 }
 
-function runGeneratorWorker(job, format, preview, timeoutMs) {
+function runGeneratorWorker(job, format, preview, timeoutMs, onCancel) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(job.workerPath, {
       workerData: { imagePath: job.imagePath, values: job.params, format, preview, name: job.name }
@@ -476,7 +568,8 @@ function runGeneratorWorker(job, format, preview, timeoutMs) {
       if (error) reject(error);
       else resolve({ output: Buffer.from(result.output), items: parseItemEchoes(result.itemEchoes), plates: null, info: result.info });
     };
-    const timer = setTimeout(() => finish(new RenderTimeoutError(`The lithophane took longer than ${Math.round(timeoutMs / 1000)} seconds. Use a larger Detail value.`)), timeoutMs);
+    const timer = setTimeout(() => finish(new RenderTimeoutError(`The generator took longer than ${Math.round(timeoutMs / 1000)} seconds. Use a larger Detail value.`)), timeoutMs);
+    onCancel?.(() => finish(new RenderCancelledError('Render canceled.')));
     worker.once('message', result => {
       if (result.error) finish(new Error(result.error));
       else if (!(result.output instanceof ArrayBuffer)) finish(new Error('The lithophane generator returned an invalid mesh.'));
@@ -489,28 +582,44 @@ function runGeneratorWorker(job, format, preview, timeoutMs) {
   });
 }
 
-async function renderPreview(toolId, values) {
-  const { manifest, sourcePath } = await readManifest(toolId);
-  if (isGenerator(manifest)) return runGeneratorWorker(await prepareGeneratorJob(manifest, sourcePath, values), '3mf', true, PREVIEW_TIMEOUT_MS);
-  const job = await prepareRenderJob(toolId, values);
-  // Preview is rendered as 3MF so model colors are visible in the viewer.
-  return runRenderWorker(job, '3mf', job.sourceSetsResolution ? null : PREVIEW_QUALITY, PREVIEW_TIMEOUT_MS);
+async function cachedPreview(key, run) {
+  const hit = previewCache.get(key);
+  if (hit) return hit;
+  const result = await run();
+  previewCache.set(key, result, result.output.byteLength);
+  return result;
 }
 
-async function renderExport(toolId, values, format) {
+async function renderPreview(toolId, values) {
+  const register = beginPreview();
+  const { manifest, sourcePath, manifestPath } = await readManifest(toolId);
+  const sourceStamp = (await fs.stat(sourcePath)).mtimeMs;
+  if (isGenerator(manifest)) {
+    const job = await prepareGeneratorJob(manifest, sourcePath, values);
+    const key = RenderCache.key(['generator', toolId, manifest.generatorVersion, sourceStamp, job.params]);
+    return cachedPreview(key, () => runGeneratorWorker(job, '3mf', true, PREVIEW_TIMEOUT_MS, register));
+  }
+  const job = await prepareRenderJob(toolId, values);
+  const quality = job.sourceSetsResolution ? null : PREVIEW_QUALITY;
+  const key = RenderCache.key(['scad', toolId, sourceStamp, job.params, job.nestedParameterOverrides, job.fontPaths, quality, manifestPath]);
+  // Preview is rendered as 3MF so model colors are visible in the viewer.
+  return cachedPreview(key, () => runRenderWorker(job, '3mf', quality, PREVIEW_TIMEOUT_MS, register));
+}
+
+async function renderExport(toolId, values, format, register) {
   const { manifest, sourcePath } = await readManifest(toolId);
   if (isGenerator(manifest)) {
-    const { output } = await runGeneratorWorker(await prepareGeneratorJob(manifest, sourcePath, values), format, false, EXPORT_TIMEOUT_MS);
+    const { output } = await runGeneratorWorker(await prepareGeneratorJob(manifest, sourcePath, values), format, false, EXPORT_TIMEOUT_MS, register);
     return { output, plates: null, quality: 'maximum', separateObjects: false };
   }
   const job = await prepareRenderJob(toolId, values);
   try {
-    const { output, plates } = await runRenderWorker(job, format, EXPORT_QUALITY, EXPORT_TIMEOUT_MS);
+    const { output, plates } = await runRenderWorker(job, format, EXPORT_QUALITY, EXPORT_TIMEOUT_MS, register);
     return { output, plates, quality: 'maximum', separateObjects: job.separateObjects };
   } catch (error) {
     if (!(error instanceof RenderTimeoutError)) throw error;
     // Very heavy models (e.g. minkowski with spheres) can exceed the budget at maximum resolution.
-    const { output, plates } = await runRenderWorker(job, format, job.sourceSetsResolution ? null : { fa: 4, fs: 0.5 }, EXPORT_FALLBACK_TIMEOUT_MS);
+    const { output, plates } = await runRenderWorker(job, format, job.sourceSetsResolution ? null : { fa: 4, fs: 0.5 }, EXPORT_FALLBACK_TIMEOUT_MS, register);
     return { output, plates, quality: 'model', separateObjects: job.separateObjects };
   }
 }
@@ -731,7 +840,8 @@ ipcMain.handle('tools:import-project', async () => {
   }
 });
 
-ipcMain.handle('tools:import-url', async (_event, url) => {
+// Validates an HTTPS link to a .scad file, checks that it is public, and downloads it (max 10 MB).
+async function fetchScadFromUrl(url) {
   let parsed;
   try {
     parsed = new URL(url);
@@ -768,13 +878,79 @@ ipcMain.handle('tools:import-url', async (_event, url) => {
   }
   const source = Buffer.concat(chunks).toString('utf8');
   if (!source.trim()) throw new Error('The SCAD file is empty.');
+  return { source, parsed };
+}
+
+ipcMain.handle('tools:import-zip', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Select a ZIP archive with an OpenSCAD project',
+    properties: ['openFile'],
+    filters: [{ name: 'ZIP archive', extensions: ['zip'] }]
+  });
+  if (result.canceled || !result.filePaths[0]) return null;
+  const zipPath = result.filePaths[0];
+  const stat = await fs.stat(zipPath);
+  if (stat.size > 150 * 1024 * 1024) throw new Error('The ZIP archive exceeds the 150 MB limit.');
+  let plan;
+  try {
+    plan = planZipImport(readZip(await fs.readFile(zipPath)), path.basename(zipPath, path.extname(zipPath)));
+  } catch (error) {
+    throw new Error(error.message.replace(/^The exported 3MF/, 'The ZIP archive'));
+  }
+  const id = randomUUID();
+  const toolDirectory = path.join(dataPaths().tools, id);
+  const destination = path.join(toolDirectory, 'project');
+  try {
+    for (const file of plan.files) {
+      const target = path.join(destination, ...file.path.split('/'));
+      if (!target.startsWith(destination + path.sep)) continue;
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, file.data);
+    }
+    const source = plan.files.find(file => file.path === plan.entry).data.toString('utf8');
+    if (Buffer.byteLength(source) > MAX_SCAD_BYTES) throw new Error('The main SCAD file exceeds the 10 MB size limit.');
+    const manifest = {
+      id,
+      name: sanitizeName(path.basename(zipPath, path.extname(zipPath))),
+      category: 'Project',
+      entry: path.join('project', ...plan.entry.split('/')),
+      sourceUrl: '',
+      parameters: parseParameters(source),
+      parameterParserVersion: PARAMETER_PARSER_VERSION,
+      createdAt: new Date().toISOString()
+    };
+    await fs.writeFile(path.join(toolDirectory, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+    return { tool: manifest, tools: await listTools(), mainFile: plan.entry, scadCount: plan.scadCount };
+  } catch (error) {
+    await fs.rm(toolDirectory, { recursive: true, force: true });
+    throw error;
+  }
+});
+
+ipcMain.handle('tools:import-url', async (_event, url) => {
+  const { source, parsed } = await fetchScadFromUrl(url);
   const tool = await saveTool(source, path.basename(parsed.pathname, '.scad'), 'Imported', parsed.href);
   return { tool, tools: await listTools() };
 });
 
+// Downloads the tool's source link again and replaces the stored model; the user's own
+// (manual) parameters are kept and the parameter list is read again from the new source.
+ipcMain.handle('tools:update-from-url', async (_event, toolId) => {
+  const { manifest, manifestPath, sourcePath } = await readManifest(toolId);
+  if (!manifest.sourceUrl) throw new Error('This tool was not imported from a URL, so there is nothing to update.');
+  const { source } = await fetchScadFromUrl(manifest.sourceUrl);
+  const previous = await fs.readFile(sourcePath, 'utf8');
+  if (previous === source) return { updated: false, tools: await listTools() };
+  await fs.writeFile(sourcePath, source, 'utf8');
+  manifest.parameterParserVersion = null; // readManifest parses again and keeps manual parameters
+  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  previewCache.clear();
+  return { updated: true, tools: await listTools() };
+});
+
 ipcMain.handle('tools:delete', async (_event, toolId) => {
   const { manifest } = await readManifest(toolId);
-  if (isGenerator(manifest)) throw new Error('The built-in Lithophane generator cannot be deleted.');
+  if (isGenerator(manifest)) throw new Error('Built-in generators cannot be deleted.');
   const result = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
     buttons: ['Delete tool', 'Cancel'],
@@ -786,6 +962,7 @@ ipcMain.handle('tools:delete', async (_event, toolId) => {
   });
   if (result.response !== 0) return { deleted: false, tools: await listTools() };
   await fs.rm(path.join(dataPaths().tools, toolId), { recursive: true, force: false });
+  await fs.rm(presetFile(toolId), { force: true });
   return { deleted: true, tools: await listTools() };
 });
 
@@ -937,6 +1114,15 @@ ipcMain.handle('tools:trace-image', async (_event, rgba, width, height, options)
   return runTraceWorker(request);
 });
 
+// The export in progress can be stopped from the export dialog.
+let cancelRunningExport = null;
+let exportCancelRequested = false;
+
+ipcMain.handle('tools:cancel-export', () => {
+  exportCancelRequested = true;
+  cancelRunningExport?.();
+});
+
 // options.perPlate: tools that lay parts on several plates (an `export_plate` number parameter plus
 // echo("formforge-plates", n)) are rendered once per plate and written as "<name> - plate N.<ext>".
 ipcMain.handle('tools:export', async (event, toolId, values, format, transformPayload, options = {}) => {
@@ -963,8 +1149,14 @@ ipcMain.handle('tools:export', async (event, toolId, values, format, transformPa
     const grouped = format === '3mf' && rendered.separateObjects ? groupObjectsAsParts(rendered.output, manifest.name) : rendered.output;
     return applyMeshTransform(grouped, format, transform);
   };
+  exportCancelRequested = false;
+  const register = cancel => {
+    cancelRunningExport = cancel;
+    if (exportCancelRequested) cancel();
+  };
+  try {
   if (!perPlate) {
-    const rendered = await renderExport(toolId, values, format);
+    const rendered = await renderExport(toolId, values, format, register);
     const output = finish(rendered);
     await fs.writeFile(result.filePath, output);
     await settingsWrite({ exportDirectory: path.dirname(result.filePath) });
@@ -978,7 +1170,8 @@ ipcMain.handle('tools:export', async (event, toolId, values, format, transformPa
   for (let plate = 1; plate <= count; plate++) {
     if (Number.isFinite(plateParameter.max) && plate > plateParameter.max) break;
     event.sender.send('export:progress', { plate, count: plate === 1 ? null : count });
-    const rendered = await renderExport(toolId, { ...values, export_plate: plate }, format);
+    if (exportCancelRequested) throw new RenderCancelledError('Export canceled.');
+    const rendered = await renderExport(toolId, { ...values, export_plate: plate }, format, register);
     if (plate === 1) count = Math.min(rendered.plates || 1, MAX_EXPORT_PLATES);
     if (rendered.quality !== 'maximum') quality = rendered.quality;
     const output = finish(rendered);
@@ -988,6 +1181,122 @@ ipcMain.handle('tools:export', async (event, toolId, values, format, transformPa
   }
   await settingsWrite({ exportDirectory: path.dirname(result.filePath) });
   return { canceled: false, files, filePath: files[0].filePath, quality, bytes: files.reduce((sum, file) => sum + file.bytes, 0) };
+  } catch (error) {
+    if (error instanceof RenderCancelledError) return { canceled: true, stopped: true };
+    throw error;
+  } finally {
+    cancelRunningExport = null;
+  }
+});
+
+// --- Presets: saved parameter sets, one JSON file per tool (library/presets/<toolId>.json) ---------------------
+
+const MAX_PRESETS = 200;
+const MAX_PRESET_FILE_BYTES = 5 * 1024 * 1024;
+
+function presetFile(toolId) {
+  if (typeof toolId !== 'string' || !/^[\w-]+$/.test(toolId)) throw new Error('Invalid tool.');
+  return path.join(dataPaths().root, 'presets', toolId + '.json');
+}
+
+function validatePresetList(list) {
+  if (!Array.isArray(list) || list.length > MAX_PRESETS) throw new Error('Invalid preset list.');
+  return list.map(preset => {
+    if (!preset || typeof preset !== 'object' || typeof preset.name !== 'string' || !preset.name.trim() || preset.name.length > 60
+      || !preset.values || typeof preset.values !== 'object' || Array.isArray(preset.values)) {
+      throw new Error('A preset is invalid.');
+    }
+    const id = typeof preset.id === 'string' && /^[\w-]{1,64}$/.test(preset.id) ? preset.id : randomUUID();
+    return { id, name: preset.name.trim(), values: preset.values };
+  });
+}
+
+// null = this tool has no preset file yet (the renderer then moves presets from its old browser storage).
+ipcMain.handle('presets:read', async (_event, toolId) => {
+  try {
+    return validatePresetList(JSON.parse(await fs.readFile(presetFile(toolId), 'utf8')));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    console.error('Could not read presets:', error);
+    return [];
+  }
+});
+
+ipcMain.handle('presets:write', async (_event, toolId, list) => {
+  const presets = validatePresetList(list);
+  const text = JSON.stringify(presets, null, 2);
+  if (Buffer.byteLength(text) > MAX_PRESET_FILE_BYTES) throw new Error('The presets are too large to save.');
+  const file = presetFile(toolId);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, text, 'utf8');
+  return presets;
+});
+
+ipcMain.handle('presets:export', async (_event, toolId, list) => {
+  const { manifest } = await readManifest(toolId);
+  const presets = validatePresetList(list);
+  if (!presets.length) throw new Error('This tool has no presets to export.');
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export presets',
+    defaultPath: path.join((await settingsRead()).exportDirectory || app.getPath('desktop'), `${sanitizeName(manifest.name)} presets.json`),
+    filters: [{ name: 'BonaStudio presets', extensions: ['json'] }]
+  });
+  if (result.canceled || !result.filePath) return { canceled: true };
+  await fs.writeFile(result.filePath, JSON.stringify({ bonastudioPresets: 1, tool: manifest.name, presets }, null, 2), 'utf8');
+  return { canceled: false, filePath: result.filePath, count: presets.length };
+});
+
+ipcMain.handle('presets:import', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Import presets',
+    properties: ['openFile'],
+    filters: [{ name: 'BonaStudio presets', extensions: ['json'] }]
+  });
+  if (result.canceled || !result.filePaths[0]) return { canceled: true };
+  const stat = await fs.stat(result.filePaths[0]);
+  if (stat.size > MAX_PRESET_FILE_BYTES) throw new Error('The preset file exceeds the 5 MB limit.');
+  let data;
+  try { data = JSON.parse(await fs.readFile(result.filePaths[0], 'utf8')); } catch { throw new Error('The file is not valid JSON.'); }
+  if (!data || data.bonastudioPresets !== 1) throw new Error('This is not a BonaStudio preset file.');
+  // Fresh ids so imported presets never collide with existing ones.
+  return { canceled: false, presets: validatePresetList(data.presets).map(preset => ({ ...preset, id: randomUUID() })) };
+});
+
+ipcMain.handle('slicer:detect', async () => {
+  const found = [];
+  for (const candidate of slicerCandidates()) {
+    if (await isExistingFile(candidate)) found.push(candidate);
+  }
+  return found;
+});
+
+ipcMain.handle('slicer:choose', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Select your slicer program',
+    properties: process.platform === 'darwin' ? ['openFile', 'openDirectory'] : ['openFile'],
+    filters: process.platform === 'win32' ? [{ name: 'Programs', extensions: ['exe'] }] : []
+  });
+  return result.canceled ? '' : result.filePaths[0];
+});
+
+// Opens exported files in the slicer chosen in Settings. Only .stl/.3mf files are passed on.
+ipcMain.handle('slicer:open', async (_event, filePaths) => {
+  const settings = await settingsRead();
+  if (!(await isExistingFile(settings.slicerPath))) throw new Error('The slicer program was not found. Choose it again in Settings.');
+  if (!Array.isArray(filePaths) || !filePaths.length || filePaths.length > MAX_EXPORT_PLATES
+    || !filePaths.every(file => typeof file === 'string' && path.isAbsolute(file) && /\.(?:stl|3mf)$/i.test(file))) {
+    throw new Error('Invalid files for the slicer.');
+  }
+  for (const file of filePaths) await fs.access(file);
+  const useOpen = process.platform === 'darwin' && settings.slicerPath.endsWith('.app');
+  const child = useOpen
+    ? spawn('open', ['-a', settings.slicerPath, ...filePaths], { detached: true, stdio: 'ignore' })
+    : spawn(settings.slicerPath, filePaths, { detached: true, stdio: 'ignore' });
+  await new Promise((resolve, reject) => {
+    child.once('error', error => reject(new Error('The slicer could not be started: ' + error.message)));
+    child.once('spawn', resolve);
+  });
+  child.unref();
 });
 
 ipcMain.handle('settings:save', async (_event, settings) => settingsWrite(settings));

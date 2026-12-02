@@ -31,6 +31,10 @@
               <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="m4 16 5-5 4 4 2-2 5 5"/><circle cx="15.5" cy="8.5" r="1.5"/></svg>
               Lithophane
             </button>
+            <button id="modeGear" class="mode-option" type="button" role="radio" aria-checked="false" title="Gear generator (no OpenSCAD needed)">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
+              Gear
+            </button>
             <button id="modeTools" class="mode-option" type="button" role="radio" aria-checked="true" title="OpenSCAD tools from your library">
               <svg viewBox="0 0 24 24"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></svg>
               SCAD tools
@@ -49,6 +53,9 @@
             <button id="addToolButton" class="button button-primary" type="button">
               <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
               Add tool
+            </button>
+            <button id="updateToolButton" class="icon-button outline-icon-button" type="button" aria-label="Update tool from its URL" title="Update from its source URL" hidden>
+              <svg viewBox="0 0 24 24"><path d="M4 11a8 8 0 0 1 14-4.5M20 5v4h-4M20 13a8 8 0 0 1-14 4.5M4 19v-4h4"/></svg>
             </button>
             <button id="deleteToolButton" class="icon-button outline-icon-button danger-hover" type="button" aria-label="Delete tool" title="Delete tool">
               <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
@@ -70,6 +77,12 @@
               <svg class="select-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></svg>
             </div>
             <button id="savePresetButton" class="button button-secondary button-compact" type="button">Save preset</button>
+            <button id="exportPresetsButton" class="icon-button small-icon-button" type="button" aria-label="Export presets" title="Export presets to a file">
+              <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg>
+            </button>
+            <button id="importPresetsButton" class="icon-button small-icon-button" type="button" aria-label="Import presets" title="Import presets from a file">
+              <svg viewBox="0 0 24 24"><path d="M12 15V4m0 0-4 4m4-4 4 4M5 19h14"/></svg>
+            </button>
             <button id="deletePresetButton" class="icon-button small-icon-button danger-hover" type="button" aria-label="Delete preset" title="Delete preset" hidden>
               <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
             </button>

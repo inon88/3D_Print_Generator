@@ -14,6 +14,7 @@ release/
 # Example tools stay local; only the first-run sample is shipped
 /examples/*
 !/examples/bracket.scad
+!/examples/library/
 
 # Private reference material and local development notes
 /reffImage/
